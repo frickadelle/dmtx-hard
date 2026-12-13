@@ -15,9 +15,8 @@ finder pattern is destroyed before Reed-Solomon ever runs. This library adds:
    spec, and a from-scratch ECC200 decoder with **erasure support** recovers
    codes beyond stock RS capacity (stage B).
 
-The ECC200 implementation (placement, RS params `prim=0x12d fcr=1`, ASCII/C40/
-EDIFACT text, randomized padding) is verified bit-exact against zxing-generated
-reference symbols.
+The rescue decoder supports single-region square symbols from 10×10 to
+26×26 and targets short ASCII codes. Other text modes have partial support.
 
 ## Usage
 
@@ -31,14 +30,20 @@ const hits = await scanBlob(file);          // File/Blob from camera or input
 Runs in the browser (WASM decoder + pure-TS image ops) and under Node for
 testing.
 
-## Test corpus
+Stage A can return other DataMatrix payloads. Stage B only proposes
+three-character seal codes and requires spare parity for speculative
+corrections. Always confirm candidates against the photo.
+
+## Tests
+
+Use Node.js 22.18+ and `npm test` for offline regression tests.
 
 `test/corpus.mjs` expects photos in `/tmp/dmtx/corpus` (not committed —
 they contain private vehicle data). Place PNG/JPG photos of seals there and
 run:
 
 ```sh
-npm test   # node test/corpus.mjs
+npm run corpus   # optional private photos, counts any code
 ```
 
 Build: `npm run build` (bundle) · Demo: `npm run demo` → http://localhost:8734/demo · Benchmark: `npm run bench`

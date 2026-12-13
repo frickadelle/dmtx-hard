@@ -2,8 +2,8 @@
  * Reed-Solomon decoder over GF(256) with erasure support for ECC200.
  *
  * Field: prime poly 0x12d, generator α=2, fcr=1 (DataMatrix spec).
- * Algorithm: syndromes → erasure locator → Berlekamp-Massey error locator →
- * Forney syndromes → Chien search → error evaluator → magnitudes.
+ * Received bytes are highest degree first. All auxiliary polynomials
+ * below use ascending powers, including the syndrome polynomial.
  */
 
 const PRIM = 0x12d;
@@ -41,156 +41,80 @@ function polyMul(a: number[], b: number[]): number[] {
   return out;
 }
 
-function polyEval(p: number[], x: number): number {
-  // p[0] = highest-degree coefficient
-  let y = p[0];
-  for (let i = 1; i < p.length; i++) {
-    y = mul(y, x) ^ p[i];
-  }
+function evaluate(p: number[], x: number): number {
+  let y = 0;
+  for (let i = p.length - 1; i >= 0; i--) y = mul(y, x) ^ p[i];
   return y;
 }
 
-/**
- * Decode a codeword array (data + ecc). erasePos: indices of known-bad
- * codewords. Returns corrected data portion or null.
- */
+// Berlekamp–Massey on the syndrome sequence after removing known erasures.
+function errorLocator(s: number[]): number[] {
+  let current = [1];
+  let previous = [1];
+  let degree = 0;
+  let shift = 1;
+  let scale = 1;
+  for (let i = 0; i < s.length; i++, shift++) {
+    let discrepancy = s[i];
+    for (let j = 1; j <= degree; j++) discrepancy ^= mul(current[j], s[i - j]);
+    if (discrepancy === 0) continue;
+    const before = current.slice();
+    const factor = div(discrepancy, scale);
+    for (let j = 0; j < previous.length; j++) {
+      current[j + shift] = (current[j + shift] ?? 0) ^ mul(factor, previous[j]);
+    }
+    if (2 * degree <= i) {
+      degree = i + 1 - degree;
+      previous = before;
+      scale = discrepancy;
+      shift = 0;
+    }
+  }
+  return current;
+}
+
+/** Correct a single ECC200 block, returning only its data bytes. */
 export function rsDecode(
   cw: Uint8Array,
   nData: number,
   nEcc: number,
-  erasePos?: number[],
+  erasePos: number[] = [],
+  reserve = 0,
 ): Uint8Array | null {
-  if (cw.length !== nData + nEcc) return null;
+  if (cw.length !== nData + nEcc || cw.length > 255 || nEcc < 1 || nData < 1) return null;
+  if (reserve < 0 || !Number.isInteger(reserve) || erasePos.length + reserve > nEcc) return null;
+  if (new Set(erasePos).size !== erasePos.length ||
+      erasePos.some(p => !Number.isInteger(p) || p < 0 || p >= cw.length)) return null;
+
   const msg = Array.from(cw);
-
-  const eraseCount = erasePos?.length ?? 0;
-  if (eraseCount > nEcc) return null;
-
-  // syndromes S_j = C(α^(fcr+j)) for j = 0..nEcc-1
-  const syndromes: number[] = [];
-  for (let j = 0; j < nEcc; j++) {
-    let s = 0;
-    for (let i = 0; i < msg.length; i++) {
-      // msg[0] is highest degree (len-1)
-      s = mul(s, EXP[(1 + j) % 255]) ^ msg[i];
-    }
-    syndromes.push(s);
+  function syndrome(i: number): number {
+    let sum = 0;
+    for (const byte of msg) sum = mul(sum, EXP[i + 1]) ^ byte;
+    return sum;
   }
-  if (syndromes.every((s) => s === 0)) {
-    return Uint8Array.from(msg.slice(0, nData));
-  }
+  const s = Array.from({ length: nEcc }, (_, i) => syndrome(i));
+  if (s.every(x => x === 0)) return cw.slice(0, nData);
 
-  // erasure locator: Λ(x) = Π (1 - X_i x) with X_i = α^(pos_i)
-  let errLoc: number[] = [1];
-  if (eraseCount > 0) {
-    for (const pos of erasePos) {
-      const Xi = EXP[(pos + 1) % 255]; // degree of position pos = len-1-pos → α^(len-1-pos - (len-1-nEcc)) = α^(nEcc-1-(pos-... simplified below
-      // For syndrome index j (α^(1+j)) and codeword degree d = len-1:
-      // error position exponent: e = len - 1 - pos; X = α^e
-      const e = msg.length - 1 - pos;
-      const X = EXP[e % 255];
-      errLoc = polyMul(errLoc, [1, X]);
-    }
-  }
+  // The first v terms of S times the erasure locator still contain
+  // contributions from the v known positions. Discard precisely those.
+  let known = [1];
+  for (const p of erasePos) known = polyMul(known, [1, EXP[msg.length - 1 - p]]);
+  const reduced = polyMul(s, known).slice(erasePos.length, nEcc);
+  const unknown = errorLocator(reduced);
+  if (2 * (unknown.length - 1) + reserve > reduced.length) return null;
 
-  // Forney syndromes: remove erasure influence
-  let forney = syndromes.slice();
-  if (eraseCount > 0) {
-    // Ω_forney = S(x) * Λ(x) mod x^nEcc
-    const prod = polyMul(syndromes, errLoc);
-    forney = prod.slice(prod.length - nEcc);
+  const locator = polyMul(known, unknown);
+  const omega = polyMul(s, locator).slice(0, nEcc);
+  const derivative = locator.slice(1).map((v, i) => i % 2 === 0 ? v : 0);
+  let roots = 0;
+  for (let pos = 0; pos < msg.length; pos++) {
+    const x = EXP[255 - (msg.length - 1 - pos)];
+    if (evaluate(locator, x) !== 0) continue;
+    const denominator = evaluate(derivative, x);
+    if (!denominator) return null;
+    msg[pos] ^= div(evaluate(omega, x), denominator);
+    roots++;
   }
-
-  // Berlekamp-Massey on Forney syndromes to find error locator additions
-  // Combined locator: start from erasure locator, BM adjusts.
-  // Standard approach: run modified BM with erasures accounted.
-  let C = errLoc.slice(); // current locator, C[0] = 1
-  let B = errLoc.slice(); // previous
-  let L = eraseCount;
-  let m = 1;
-  let b = 1;
-  for (let nn = 0; nn < nEcc; nn++) {
-    // discrepancy
-    let d = forney[nn] ?? 0;
-    for (let i = 1; i <= L; i++) {
-      if (C[i] && forney[nn - i] !== undefined) {
-        d ^= mul(C[i], forney[nn - i]);
-      }
-    }
-    if (d === 0) {
-      m++;
-    } else if (2 * L <= nn) {
-      const T = C.slice();
-      const coef = mul(d, div(1, b));
-      // C(x) = C(x) - (d/b) x^m B(x)
-      const shiftedB = new Array(m).fill(0).concat(B);
-      for (let i = 0; i < shiftedB.length; i++) {
-        if (C[i] === undefined) C[i] = 0;
-        C[i] ^= mul(coef, shiftedB[i] ?? 0);
-      }
-      L = nn + 1 - L;
-      B = T;
-      b = d;
-      m = 1;
-    } else {
-      const coef = mul(d, div(1, b));
-      const shiftedB = new Array(m).fill(0).concat(B);
-      for (let i = 0; i < shiftedB.length; i++) {
-        if (C[i] === undefined) C[i] = 0;
-        C[i] ^= mul(coef, shiftedB[i] ?? 0);
-      }
-      m++;
-    }
-  }
-
-  const numErrors = L - eraseCount;
-  if (numErrors < 0 || numErrors * 1 + eraseCount > nEcc) return null;
-  if (2 * numErrors + eraseCount > nEcc) return null;
-
-  // Chien search: roots of C
-  const positions: number[] = [];
-  for (let i = 0; i < msg.length; i++) {
-    // degree of position i = len-1-i; root when C(α^-(len-1-i)) == 0
-    const e = msg.length - 1 - i;
-    if (polyEval(C, EXP[(255 - (e % 255)) % 255]) === 0) {
-      positions.push(i);
-    }
-  }
-  const errorPositions = positions.filter((p) => !erasePos?.includes(p));
-  if (errorPositions.length !== numErrors) return null;
-
-  // error evaluator Ω = S(x)·C(x) mod x^nEcc
-  const omega = polyMul(syndromes, C).slice(-nEcc);
-
-  // Forney: Y_i = X_i^(1-fcr) · Ω(X_i^-1) / Λ'(X_i^-1)
-  const derivative: number[] = [];
-  for (let i = 1; i < C.length; i += 2) {
-    derivative.push(C[i]);
-  }
-  for (const pos of positions) {
-    const e = msg.length - 1 - pos;
-    const Xi = EXP[e % 255];
-    const XiInv = EXP[(255 - (e % 255)) % 255];
-    let num = polyEval(omega, XiInv);
-    // multiply by X_i^(1-fcr) → fcr=1 → factor 1
-    let den = 0;
-    // Λ'(x): formal derivative — only odd-power terms survive in char 2
-    for (let i = 0; i < derivative.length; i++) {
-      // term degree 2i+1 → evaluate at XiInv with power (2i+1)
-      den ^= mul(derivative[i], EXP[((255 - (e % 255)) * (2 * i + 1)) % 255]);
-    }
-    if (den === 0) return null;
-    const mag = div(num, den);
-    msg[pos] ^= mag;
-  }
-
-  // final verify
-  for (let j = 0; j < nEcc; j++) {
-    let s = 0;
-    for (let i = 0; i < msg.length; i++) {
-      s = mul(s, EXP[(1 + j) % 255]) ^ msg[i];
-    }
-    if (s !== 0) return null;
-  }
+  if (roots !== locator.length - 1 || s.some((_, i) => syndrome(i) !== 0)) return null;
   return Uint8Array.from(msg.slice(0, nData));
 }

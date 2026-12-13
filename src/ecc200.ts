@@ -2,14 +2,13 @@
  * ECC200 DataMatrix decoding: module placement (Annex M via zxing-cpp port),
  * codeword extraction, Reed-Solomon with erasures, and text decoding.
  *
- * Verified bit-exact against zxing-generated reference symbols for sizes
- * 10..26 (single-region).
+ * Single-region square symbols, sizes 10..26. Text modes are partial.
  */
 import { rsDecode } from './rs.ts';
 
 export const SIZES: Record<number, [number, number]> = {
-  10: [3, 5], 12: [5, 7], 14: [8, 10], 16: [12, 14], 18: [18, 20],
-  20: [22, 24], 22: [30, 28], 24: [36, 36], 26: [44, 42],
+  10: [3, 5], 12: [5, 7], 14: [8, 10], 16: [12, 12], 18: [18, 14],
+  20: [22, 18], 22: [30, 20], 24: [36, 24], 26: [44, 28],
 };
 
 const CORNER1 = [[-1, 0], [-1, 1], [-1, 2], [0, -2], [0, -1], [1, -1], [2, -1], [3, -1]];
@@ -263,9 +262,9 @@ function pack(bits: Uint8Array, count: number): Uint8Array {
  *
  * Strategy per threshold: plain RS, then erasure-assisted RS (unreliable
  * codewords declared as erasures), then Chase-II soft-decision search -- flip
- * subsets of the least reliable bits and let RS verify each candidate. RS with
- * 10+ ECC codewords is a strong verifier, so the search cannot silently invent
- * a plausible payload; `accept` adds an application-level format gate.
+ * subsets of the least reliable bits and let RS verify each candidate. Heuristic
+ * candidates must leave two parity symbols unused. At full erasure capacity
+ * even random input can interpolate to a valid word.
  */
 export function decodeMatrix(
   mu: Float32Array,
@@ -287,17 +286,17 @@ export function decodeMatrix(
     if (total !== nData + nEcc) continue;
     const cw = pack(bits, total);
 
-    const check = (candidate: Uint8Array, mode: string, erasures: number): Ecc200Result | null => {
-      const data = rsDecode(candidate, nData, nEcc, erasures > 0 ? undefined : undefined);
+    const check = (candidate: Uint8Array, mode: string, erased: number[] = []): Ecc200Result | null => {
+      const data = rsDecode(candidate, nData, nEcc, erased, mode === 'plain' ? 0 : 2);
       if (!data) return null;
       const text = decodeText(data);
       if (!text) return null;
       if (accept && !accept(text)) return null;
-      return { text, mode, erasures };
+      return { text, mode, erasures: erased.length };
     };
 
     // 1) plain
-    const plain = check(cw, 'plain', 0);
+    const plain = check(cw, 'plain');
     if (plain) return plain;
 
     // 2) erasures on the least reliable codewords
@@ -307,16 +306,11 @@ export function decodeMatrix(
       if (rel[i] < cwRel[c]) cwRel[c] = rel[i];
     }
     const byRel = [...cwRel.keys()].sort((a, b) => cwRel[a] - cwRel[b]);
-    for (const count of [nEcc, Math.floor(nEcc / 2), Math.floor(nEcc / 4)]) {
+    for (const count of [nEcc - 2, Math.floor(nEcc / 2), Math.floor(nEcc / 4)]) {
       const erase = byRel.slice(0, count).filter((i) => cwRel[i] < 0.18);
       if (erase.length === 0) continue;
-      const data = rsDecode(cw, nData, nEcc, erase);
-      if (data) {
-        const text = decodeText(data);
-        if (text && (!accept || accept(text))) {
-          return { text, mode: 'erasure', erasures: erase.length };
-        }
-      }
+      const hit = check(cw, 'erasure', erase);
+      if (hit) return hit;
     }
 
     // 3) Chase-II: flip subsets of the least reliable bits, RS verifies
@@ -326,7 +320,7 @@ export function decodeMatrix(
       for (;;) {
         const flipped = Uint8Array.from(bits);
         for (const i of idx) flipped[weak[i]] ^= 1;
-        const hit = check(pack(flipped, total), `chase${k}`, 0);
+        const hit = check(pack(flipped, total), `chase${k}`);
         if (hit) return hit;
         // next combination
         let p = k - 1;
