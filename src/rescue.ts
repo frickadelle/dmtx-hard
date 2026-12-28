@@ -32,7 +32,7 @@ export interface SearchOptions {
   angles?: number[];
   /** number of top candidates to hand to the decoder */
   decodeTop?: number;
-  /** density-peak count */
+  /** @deprecated The entire crop is searched once. Zero disables search. */
   peaks?: number;
   verbose?: boolean;
 }
@@ -223,16 +223,30 @@ export function sampleMu(
   n: number,
   angleDeg: number,
 ): Mu | null {
+  return sampleGrid(gray, cx, cy, pitch, n, angleDeg);
+}
+
+function sampleGrid(
+  gray: Gray,
+  cx: number,
+  cy: number,
+  pitch: number,
+  n: number,
+  angleDeg: number,
+  borderBuffer?: Float32Array,
+): Mu | null {
   const t = (angleDeg * Math.PI) / 180;
   const ux = Math.cos(t) * pitch;
   const uy = Math.sin(t) * pitch;
   const vx = -Math.sin(t) * pitch;
   const vy = Math.cos(t) * pitch;
   const { width: w, height: h, data } = gray;
-  const d = new Float32Array(n * n);
+  const d = borderBuffer ?? new Float32Array(n * n);
   const half = (n - 1) / 2;
   for (let j = 0; j < n; j++) {
-    for (let i = 0; i < n; i++) {
+    // On interior rows the search only needs the left and right columns.
+    const step = borderBuffer && j > 0 && j < n - 1 ? n - 1 : 1;
+    for (let i = 0; i < n; i += step) {
       const a = i - half;
       const b = j - half;
       const x = cx + a * ux + b * vx;
@@ -327,6 +341,35 @@ export function alignmentScore(m: Mu): number {
   return Math.max(borderScore(m), clockScore(m));
 }
 
+/** Only the perimeter contributes to alignment. Rotate its indices once per size. */
+function makeScorer(gray: Gray, n: number) {
+  const { e, mask } = borderExpect(n);
+  const border = Array.from(mask.keys()).filter((i) => mask[i]);
+  const indices = Float32Array.from(mask.keys());
+  const maps = ORIENTS.map((orient) => {
+    const { d } = orient({ d: indices, n });
+    return border.map((i) => d[i]);
+  });
+  const oriented = { d: new Float32Array(n * n), n };
+  const buffer = new Float32Array(n * n);
+  return (cx: number, cy: number, pitch: number, angle: number) => {
+    const mu = sampleGrid(gray, cx, cy, pitch, n, angle, buffer);
+    if (!mu) return -1;
+    let best = -1;
+    for (const map of maps) {
+      let sum = 0;
+      for (let k = 0; k < border.length; k++) {
+        const i = border[k];
+        const value = mu.d[map[k]];
+        oriented.d[i] = value;
+        sum += e[i] ? value : 1 - value;
+      }
+      best = Math.max(best, sum / border.length, clockScore(oriented));
+    }
+    return best;
+  };
+}
+
 /** Synthesize a clean symbol bitmap (0/255) from an oriented darkness grid. */
 export function synthSymbol(m: Mu): Gray {
   const n = m.n;
@@ -353,7 +396,7 @@ interface Cand {
 }
 
 /**
- * Exhaustive grid search over density peaks, pitches, sizes, angles, centers.
+ * Exhaustive grid search over pitches, sizes, angles, centers.
  * Returns decoded texts for the top candidates.
  */
 export async function rescueScan(
@@ -364,100 +407,72 @@ export async function rescueScan(
   const nValues = opts.nValues ?? [10, 12, 14, 16, 18, 20, 22, 24, 26, 28];
   const angles = opts.angles ?? [-12, -9, -6, -3, 0, 3, 6, 9, 12];
   const decodeTop = opts.decodeTop ?? 30;
-  const normed = normalize(gray);
-  const blurred = gaussianBlur(normed, 1.4);
+  const deadline = opts.deadline ?? Number.POSITIVE_INFINITY;
+  if ((opts.peaks ?? 1) <= 0 || Date.now() > deadline) return [];
+  const blurred = gaussianBlur(normalize(gray), 1.4);
   const { width: w, height: h } = blurred;
-  const peaks = densityPeaks(normed, opts.peaks ?? 6);
   const cands: Cand[] = [];
 
-  const deadline = opts.deadline ?? Number.POSITIVE_INFINITY;
-  for (const [px, py] of peaks) {
-    if (Date.now() > deadline) break;
-    const pitches = pitchCandidates(blurred);
-    const top: Cand[] = []; // min-heap by score, bounded 40
-    const pushTop = (c: Cand) => {
-      if (top.length < 40) {
-        top.push(c);
-        top.sort((a, b) => a.score - b.score);
-      } else if (c.score > top[0].score) {
-        top[0] = c;
-        top.sort((a, b) => a.score - b.score);
-      }
-    };
-    for (const pitch of pitches) {
-      for (const n of nValues) {
-        const span = pitch * n;
-        if (span > 1.02 * Math.min(w, h) || span < 36) continue;
-        for (const ang of angles) {
-          const t = (ang * Math.PI) / 180;
-          const ux = Math.cos(t) * pitch;
-          const uy = Math.sin(t) * pitch;
-          const vx = -Math.sin(t) * pitch;
-          const vy = Math.cos(t) * pitch;
-          const half = (n - 1) / 2;
-          const minX = half * ux + half * vx;
-          const minY = half * uy + half * vy;
-          const maxX = (n - 1 - half) * ux + (n - 1 - half) * vx;
-          const maxY = (n - 1 - half) * uy + (n - 1 - half) * vy;
-          for (let cy = span / 2; cy <= h - span / 2 + 0.01; cy += pitch) {
-            if (Date.now() > deadline) break;
-            for (let cx = span / 2; cx <= w - span / 2 + 0.01; cx += pitch) {
-              if (Date.now() > deadline) break;
-              if (cx + minX < 1 || cy + minY < 1) continue;
-              if (cx + maxX > w - 2 || cy + maxY > h - 2) continue;
-              const mu = sampleMu(blurred, cx, cy, pitch, n, ang);
-              if (!mu) continue;
-              let s = -1;
-              for (const of of ORIENTS) {
-                const os = alignmentScore(of(mu));
-                if (os > s) s = os;
-              }
-              pushTop({ score: s, n, pitch, angle: ang, cx, cy });
-            }
+  // Stage B already selected this crop. Every center in it is visited below.
+  const scorers = new Map<number, ReturnType<typeof makeScorer>>();
+  const pitches = pitchCandidates(blurred);
+  const top: Cand[] = []; // min-heap by score, bounded 40
+  const pushTop = (c: Cand) => {
+    if (top.length < 40) {
+      top.push(c);
+      top.sort((a, b) => a.score - b.score);
+    } else if (c.score > top[0].score) {
+      top[0] = c;
+      top.sort((a, b) => a.score - b.score);
+    }
+  };
+  search: for (const pitch of pitches) {
+    for (const n of nValues) {
+      const span = pitch * n;
+      if (span > 1.02 * Math.min(w, h) || span < 36) continue;
+      if (!scorers.has(n)) scorers.set(n, makeScorer(blurred, n));
+      const score = scorers.get(n)!;
+      for (const ang of angles) {
+        const t = (ang * Math.PI) / 180;
+        const ux = Math.cos(t) * pitch;
+        const uy = Math.sin(t) * pitch;
+        const vx = -Math.sin(t) * pitch;
+        const vy = Math.cos(t) * pitch;
+        const half = (n - 1) / 2;
+        const minX = half * ux + half * vx;
+        const minY = half * uy + half * vy;
+        const maxX = (n - 1 - half) * ux + (n - 1 - half) * vx;
+        const maxY = (n - 1 - half) * uy + (n - 1 - half) * vy;
+        for (let cy = span / 2; cy <= h - span / 2 + 0.01; cy += pitch) {
+          if (Date.now() > deadline) break search;
+          for (let cx = span / 2; cx <= w - span / 2 + 0.01; cx += pitch) {
+            if (Date.now() > deadline) break search;
+            if (cx + minX < 1 || cy + minY < 1) continue;
+            if (cx + maxX > w - 2 || cy + maxY > h - 2) continue;
+            const s = score(cx, cy, pitch, ang);
+            if (s >= 0) pushTop({ score: s, n, pitch, angle: ang, cx, cy });
           }
         }
       }
     }
-    top.sort((a, b) => b.score - a.score);
-    if (opts.verbose) {
-      console.log(
-        `peak (${px.toFixed(0)},${py.toFixed(0)}) top:`,
-        top.slice(0, 4).map((c) => [c.score.toFixed(3), c.n, c.pitch.toFixed(1), c.angle]),
-      );
-    }
-    // refine top 3 around (cx, cy)
-    for (const c0 of top.slice(0, 3)) {
-      let best: Cand = { ...c0 };
-      for (let dx = -2; dx <= 2; dx++) {
-        for (let dy = -2; dy <= 2; dy++) {
-          for (const da of [-1.5, 0, 1.5]) {
-            const mu = sampleMu(
-              blurred,
-              c0.cx + (dx * c0.pitch) / 4,
-              c0.cy + (dy * c0.pitch) / 4,
-              c0.pitch,
-              c0.n,
-              c0.angle + da,
-            );
-            if (!mu) continue;
-            for (const of of ORIENTS) {
-              const s = alignmentScore(of(mu));
-              if (s > best.score) {
-                best = {
-                  score: s,
-                  n: c0.n,
-                  pitch: c0.pitch,
-                  angle: c0.angle + da,
-                  cx: c0.cx + (dx * c0.pitch) / 4,
-                  cy: c0.cy + (dy * c0.pitch) / 4,
-                };
-              }
-            }
-          }
+  }
+  top.sort((a, b) => b.score - a.score);
+  // refine top 3 around (cx, cy)
+  for (const c0 of top.slice(0, 3)) {
+    const score = scorers.get(c0.n)!;
+    let best = c0;
+    for (let dx = -2; dx <= 2; dx++) {
+      for (let dy = -2; dy <= 2; dy++) {
+        for (const da of [-1.5, 0, 1.5]) {
+          const cx = c0.cx + (dx * c0.pitch) / 4;
+          const cy = c0.cy + (dy * c0.pitch) / 4;
+          const angle = c0.angle + da;
+          const s = score(cx, cy, c0.pitch, angle);
+          if (s > best.score) best = { ...c0, score: s, angle, cx, cy };
         }
       }
-      cands.push(best);
     }
+    cands.push(best);
   }
   cands.sort((a, b) => b.score - a.score);
   if (opts.verbose) {
