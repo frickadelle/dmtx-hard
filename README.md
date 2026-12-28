@@ -37,6 +37,13 @@ first. If neither finds the three-character shield, grid rescue gets up to
 resumes at the next grid row with the remaining budget. The two ZXing passes share 15 seconds
 and the two rescue passes share 60 seconds by default.
 
+For photos at least 1600 pixels on both sides, the default search uses
+native sticker and density crops. ZXing tries raw, Otsu and adaptive (61 px)
+variants on the density crops. It skips wider crops and enlargement.
+Use `exhaustiveZXing: true` to restore all variants within the same time
+budget. This can help with very small codes. Smaller images, scans without
+rescue and first-only scans already use the full search.
+
 Use `rescue: false` to skip grid search. With `firstOnly: true`, the scanner
 tries the original ZXing order before rescue and can stop on the longer code.
 

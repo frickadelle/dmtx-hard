@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { prepareZXingModule } from 'zxing-wasm/reader';
 import { writeBarcode } from 'zxing-wasm/writer';
 import { scanGray, scanImageData, scanChannels, toChannels } from '../src/index.ts';
 import { scanSource } from '../src/pipeline.ts';
@@ -96,4 +97,42 @@ test('firstOnly keeps the original decoder order for a multi-code frame', async 
   const image = { data, width, height };
   assert.deepEqual((await scanGray(image, { firstOnly: true })).map(h => h.text), ['ABCDE', 'A7Z']);
   assert.deepEqual((await scanGray(image)).map(h => h.text), ['A7Z', 'ABCDE']);
+});
+
+test('ZXing receives opaque grayscale rows in both directions', async t => {
+  const wasm = await prepareZXingModule({ fireImmediately: true });
+  const read = wasm.readBarcodesFromPixmap.bind(wasm);
+  const rows = [];
+  t.mock.method(wasm, 'readBarcodesFromPixmap', (ptr, w, h, opts) => {
+    rows.push(wasm.HEAPU8.slice(ptr, ptr + w * h * 4));
+    return read(ptr, w, h, opts);
+  });
+  const width = 100, height = 96;
+  const data = seal(width, false).data.slice(0, width * height);
+  await scanGray({ data, width, height });
+  assert.equal(rows.length, 2);
+  for (let i = 0; i < data.length; i++) {
+    const j = i + width - 1 - 2 * (i % width);
+    for (const [row, v] of [[rows[0], data[i]], [rows[1], data[j]]]) {
+      assert.deepEqual([...row.subarray(4 * i, 4 * i + 4)], [v, v, v, 255]);
+    }
+  }
+});
+
+test('large photos try native crops first and can opt back into enlargement', async t => {
+  const wasm = await prepareZXingModule({ fireImmediately: true });
+  const image = photo(1600, false);
+  // Accept either the enlarged small crop (403 px) or the native large crop (416 px).
+  const read = wasm.readBarcodesFromPixmap.bind(wasm);
+  t.mock.method(wasm, 'readBarcodesFromPixmap', (ptr, w, h, opts) =>
+    w >= 400 ? read(ptr, w, h, opts) : { size: () => 0 });
+  let now = 0;
+  t.mock.method(Date, 'now', () => ++now);
+  const opts = { maxDim: 80, rescueBudgetMs: 1 };
+  const [native] = await scanImageData(image, opts);
+  assert.match(native.recipe, /\/0\.13\/gray\/raw\/s1$/);
+  for (const mode of [{ exhaustiveZXing: true }, { firstOnly: true }, { rescue: false }]) {
+    const [enlarged] = await scanImageData(image, { ...opts, ...mode });
+    assert.match(enlarged.recipe, /\/0\.07\/gray\/raw\/s1\.8$/);
+  }
 });
