@@ -11,7 +11,6 @@ import {
   type Gray,
   resize,
   crop,
-  flipH,
   otsuBin,
   adaptiveThresholdMean,
 } from './image.ts';
@@ -60,6 +59,8 @@ export interface ScanOptions {
   rescue?: boolean;
   /** stop at the first decoded code (fast, but may miss the shield code) */
   firstOnly?: boolean;
+  /** also try enlarged and wide crops on high-resolution photos */
+  exhaustiveZXing?: boolean;
   /** total budget for both ZXing passes in ms (default 15000) */
   budgetMs?: number;
   /** total budget for both rescue passes in ms (default 60000) */
@@ -76,18 +77,19 @@ export interface Channels {
   rgba?: Uint8Array | Uint8ClampedArray;
 }
 
-function asImageData(g: Gray) {
-  const out = new Uint8ClampedArray(g.width * g.height * 4);
-  for (let i = 0, j = 0; i < g.data.length; i++, j += 4) {
-    out[j] = out[j + 1] = out[j + 2] = g.data[i];
-    out[j + 3] = 255;
+// Each decode completes before the next variant reuses this RGBA buffer.
+async function decodeOne(g: Gray, mirror: boolean, data: ImageData['data']): Promise<string[]> {
+  const { width, height } = g;
+  const step = mirror ? -1 : 1;
+  for (let y = 0, j = 0; y < height; y++) {
+    let i = y * width + (mirror ? width - 1 : 0);
+    for (let x = 0; x < width; x++, i += step, j += 4) {
+      data[j] = data[j + 1] = data[j + 2] = g.data[i];
+      data[j + 3] = 255;
+    }
   }
-  return { data: out, width: g.width, height: g.height, colorSpace: 'srgb' as const };
-}
-
-async function decodeOne(g: Gray): Promise<string[]> {
   try {
-    const res = await readBarcodes(asImageData(g) as never, {
+    const res = await readBarcodes({ data, width, height, colorSpace: 'srgb' }, {
       formats: ['DataMatrix'],
       tryDownscale: true,
       tryInvert: true,
@@ -134,7 +136,7 @@ function cropAt(ch: Channels, cx: number, cy: number, half: number): Channels {
 
 type Point = [number, number];
 
-function* fallbackRegions(ch: Channels, full: Channels, peaks: Point[]): Generator<Region> {
+function* fallbackRegions(ch: Channels, full: Channels, peaks: Point[], compact: boolean): Generator<Region> {
   const minDim = Math.min(ch.gray.width, ch.gray.height);
   for (const frac of [0.09, 0.16]) {
     const half = Math.round(minDim * frac);
@@ -143,11 +145,12 @@ function* fallbackRegions(ch: Channels, full: Channels, peaks: Point[]): Generat
       yield {
         name: `peak@${Math.round(px)},${Math.round(py)}/${frac}`,
         ch: cropAt(ch, px, py, half),
-        scales: [1, 1.8],
-        set: 'all',
+        scales: compact ? [1] : [1, 1.8],
+        set: compact ? 'fast' : 'all',
       };
     }
   }
+  if (compact) return;
   for (const frac of [0.28, 0.45]) {
     const half = Math.round(minDim * frac);
     for (const [px, py] of peaks.slice(0, 2)) {
@@ -202,13 +205,14 @@ export async function scanSource(source: Source, opts: ScanOptions = {}): Promis
       const w = Math.round(region.ch.gray.width * scale);
       const h = Math.round(region.ch.gray.height * scale);
       if (Math.max(w, h) > 3200 || Math.min(w, h) < 24) continue;
+      const pixels = new Uint8ClampedArray(w * h * 4);
       for (const [cname, base] of [['gray', region.ch.gray], ['value', region.ch.value]] as const) {
         if (channel && channel !== cname) continue;
         const scaled = scale === 1 ? base : resize(base, w, h);
         for (const [vname, v] of variants(scaled, region.set)) {
           for (const mirror of [false, true]) {
-            const img = mirror ? flipH(v) : v;
-            for (const text of await decodeOne(img)) {
+            if (Date.now() >= zxingDeadline) return;
+            for (const text of await decodeOne(v, mirror, pixels)) {
               if (hits.some((hit) => hit.text === text)) continue;
               hits.push({
                 text,
@@ -240,6 +244,9 @@ export async function scanSource(source: Source, opts: ScanOptions = {}): Promis
 
   let remaining = opts.rescue === false ? 0 : (opts.rescueBudgetMs ?? 60000);
   const early = remaining > 0 && !opts.firstOnly;
+  // On large photos the native peak crops already span hundreds of pixels.
+  // Leave the wider field to the full-frame pass and fine detail to grid rescue.
+  const compact = early && !opts.exhaustiveZXing && Math.min(width, height) >= 1600;
   const small = stickerRegion(0.07, early ? [1] : [1, 1.8]);
   if (small) await scan(small);
   if (done()) return finish();
@@ -292,13 +299,13 @@ export async function scanSource(source: Source, opts: ScanOptions = {}): Promis
     if (done()) return finish();
     await scan(frame, 'value');
     if (done()) return finish();
-    if (small) await scan({ ...small, scales: [1.8] });
+    if (small && !compact) await scan({ ...small, scales: [1.8] });
     if (done()) return finish();
-    const large = stickerRegion(0.13, [1, 1.8]);
+    const large = stickerRegion(0.13, compact ? [1] : [1, 1.8]);
     if (large) await scan(large);
     if (done()) return finish();
   }
-  for (const region of fallbackRegions(ch, full, peaks)) {
+  for (const region of fallbackRegions(ch, full, peaks, compact)) {
     if (Date.now() >= zxingDeadline) break;
     await scan(region);
     if (done()) return finish();

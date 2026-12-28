@@ -82,7 +82,7 @@ export function rsDecode(
 
   // erasure locator: Λ(x) = Π (1 - X_i x) with X_i = α^(pos_i)
   let errLoc: number[] = [1];
-  if (eraseCount > 0) {
+  if (erasePos?.length) {
     for (const pos of erasePos) {
       const Xi = EXP[(pos + 1) % 255]; // degree of position pos = len-1-pos → α^(len-1-pos - (len-1-nEcc)) = α^(nEcc-1-(pos-... simplified below
       // For syndrome index j (α^(1+j)) and codeword degree d = len-1:
