@@ -56,13 +56,13 @@ export interface ScanHit {
 export interface ScanOptions {
   /** max dimension for the stage-A base image */
   maxDim?: number;
-  /** run the expensive grid-rescue stage when stage A finds nothing */
+  /** enable grid rescue between the initial and extended ZXing passes */
   rescue?: boolean;
   /** stop at the first decoded code (fast, but may miss the shield code) */
   firstOnly?: boolean;
-  /** wall-clock budget for the stage-A ladder in ms (default 15000) */
+  /** total budget for both ZXing passes in ms (default 15000) */
   budgetMs?: number;
-  /** wall-clock budget for the stage-B rescue in ms (default 60000) */
+  /** total budget for both rescue passes in ms (default 60000) */
   rescueBudgetMs?: number;
   verbose?: boolean;
 }
@@ -132,48 +132,17 @@ function cropAt(ch: Channels, cx: number, cy: number, half: number): Channels {
   };
 }
 
-/** A sticker hit can skip splitting, resizing and locating peaks in the full photo. */
-function* regions(source: Source, maxDim: number): Generator<Region> {
-  const { width, height, rgba } = source;
-  const minDim = Math.min(width, height);
-  const yc = rgba && yellowCentroid(rgba, width, height);
-  if (yc) {
-    for (const frac of [0.07, 0.13]) {
-      const half = Math.round(minDim * frac);
-      if (half < 40) continue;
-      yield {
-        name: `yellow@${yc.x},${yc.y}/${frac}`,
-        ch: source.sticker(yc.x, yc.y, half),
-        scales: [1, 1.8],
-        set: 'all',
-      };
-    }
-  }
+type Point = [number, number];
 
-  const ch = source.full();
-  const { gray, value } = ch;
-  const fscale = Math.min(1, maxDim / Math.max(gray.width, gray.height));
-  const full: Channels = fscale < 1
-    ? {
-        gray: resize(gray, Math.round(gray.width * fscale), Math.round(gray.height * fscale)),
-        value: resize(value, Math.round(value.width * fscale), Math.round(value.height * fscale)),
-      }
-    : ch;
-  yield { name: 'full', ch: full, scales: [1], set: 'fast' };
-
-  const up = fscale < 1 ? 1 / fscale : 1;
-  const peaks = densityPeaks(
-    normalize(full.gray),
-    4,
-    Math.max(8, Math.round(Math.min(full.gray.width, full.gray.height) / 28)),
-  );
+function* fallbackRegions(ch: Channels, full: Channels, peaks: Point[]): Generator<Region> {
+  const minDim = Math.min(ch.gray.width, ch.gray.height);
   for (const frac of [0.09, 0.16]) {
     const half = Math.round(minDim * frac);
     if (half < 40) continue;
     for (const [px, py] of peaks) {
       yield {
-        name: `peak@${Math.round(px * up)},${Math.round(py * up)}/${frac}`,
-        ch: cropAt(ch, px * up, py * up, half),
+        name: `peak@${Math.round(px)},${Math.round(py)}/${frac}`,
+        ch: cropAt(ch, px, py, half),
         scales: [1, 1.8],
         set: 'all',
       };
@@ -183,8 +152,8 @@ function* regions(source: Source, maxDim: number): Generator<Region> {
     const half = Math.round(minDim * frac);
     for (const [px, py] of peaks.slice(0, 2)) {
       yield {
-        name: `peak@${Math.round(px * up)},${Math.round(py * up)}/${frac}`,
-        ch: cropAt(ch, px * up, py * up, half),
+        name: `peak@${Math.round(px)},${Math.round(py)}/${frac}`,
+        ch: cropAt(ch, px, py, half),
         scales: [1],
         set: 'all',
       };
@@ -193,93 +162,25 @@ function* regions(source: Source, maxDim: number): Generator<Region> {
   yield { name: 'full-up', ch: full, scales: [2, 4], set: 'all' };
 }
 
-async function stageA(source: Source, opts: ScanOptions): Promise<ScanHit[]> {
-  const hits: ScanHit[] = [];
-  const seen = new Set<string>();
-  const deadline = Date.now() + (opts.budgetMs ?? 15000);
-  for (const region of regions(source, opts.maxDim ?? 1600)) {
-    if (Date.now() > deadline) break;
-    for (const scale of region.scales) {
-      const w = Math.round(region.ch.gray.width * scale);
-      const h = Math.round(region.ch.gray.height * scale);
-      if (Math.max(w, h) > 3200 || Math.min(w, h) < 24) continue;
-      for (const [cname, base] of [['gray', region.ch.gray], ['value', region.ch.value]] as const) {
-        const scaled = scale === 1 ? base : resize(base, w, h);
-        for (const [vname, v] of variants(scaled, region.set)) {
-          for (const mirror of [false, true]) {
-            const img = mirror ? flipH(v) : v;
-            for (const text of await decodeOne(img)) {
-              if (seen.has(text)) continue;
-              seen.add(text);
-              hits.push({
-                text,
-                source: 'zxing',
-                recipe: `${region.name}/${cname}/${vname}/s${scale}${mirror ? '/mirror' : ''}`,
-              });
-            }
-          }
-          // stop as soon as the priority target (shield code) is found
-          if (hits.length > 0 && (opts.firstOnly || hits.some(isShieldHit))) return hits;
-          if (Date.now() > deadline) return hits;
-        }
-      }
-    }
-  }
-  return hits;
-}
-
-/** Run the grid rescue on the most promising native-resolution crops. */
-async function stageB(ch: Channels, opts: ScanOptions): Promise<ScanHit[]> {
-  const thresholds: number[] = [];
-  for (let t = 0.3; t <= 0.75; t += 0.05) thresholds.push(t);
-  const minDim = Math.min(ch.gray.width, ch.gray.height);
-  const fscale = Math.min(1, (opts.maxDim ?? 1600) / Math.max(ch.gray.width, ch.gray.height));
-  const full: Gray = fscale < 1
-    ? resize(ch.gray, Math.round(ch.gray.width * fscale), Math.round(ch.gray.height * fscale))
-    : ch.gray;
-  const up = fscale < 1 ? 1 / fscale : 1;
-  const peaks = densityPeaks(
-    normalize(full),
-    3,
-    Math.max(8, Math.round(Math.min(full.width, full.height) / 28)),
-  );
-  const rescueHits: ScanHit[] = [];
-  const seen = new Set<string>();
-  const deadline = Date.now() + (opts.rescueBudgetMs ?? 60000);
-  const targets: Array<[number, number]> = [];
-  if (ch.rgba) {
-    const yc = yellowCentroid(ch.rgba, ch.gray.width, ch.gray.height);
-    if (yc) targets.push([yc.x, yc.y]);
-  }
-  for (const [px, py] of [...targets, ...peaks]) {
+function rescueRegions(gray: Gray, sticker: Point | null, peaks: Point[]) {
+  const targets = peaks.slice(0, 3);
+  if (sticker) targets.unshift(sticker);
+  const regions: Array<() => Gray> = [];
+  for (const [x, y] of targets) {
     for (const frac of [0.09, 0.16]) {
-      const half = Math.round(minDim * frac);
+      const half = Math.round(Math.min(gray.width, gray.height) * frac);
       if (half < 40) continue;
-      if (Date.now() > deadline) return rescueHits;
-      const region = crop(ch.gray, px * up - half, py * up - half, px * up + half, py * up + half);
-      await rescueScan(
-        region,
-        async (mu, n) => {
-          const r = decodeMatrix(mu, n, thresholds);
-          if (!r) return null;
-          if (!seen.has(r.text)) {
-            seen.add(r.text);
-            rescueHits.push({ text: r.text, source: 'rescue', score: r.corrected });
-          }
-          return r.text;
-        },
-        { verbose: opts.verbose, deadline },
-      );
-      if (rescueHits.length > 0 || Date.now() > deadline) return rescueHits;
+      regions.push(() => crop(gray, x - half, y - half, x + half, y + half));
     }
   }
-  return rescueHits;
+  return regions;
 }
 
 const SHIELD_RE = /^[A-Za-z0-9]{3}$/;
 
 /** shield codes are the 3-character payloads printed on the coat of arms */
 const isShieldHit = (h: ScanHit) => SHIELD_RE.test(h.text);
+const shieldFirst = (a: ScanHit, b: ScanHit) => Number(isShieldHit(b)) - Number(isShieldHit(a));
 
 export async function scanChannels(ch: Channels, opts: ScanOptions = {}): Promise<ScanHit[]> {
   return scanSource({
@@ -291,16 +192,121 @@ export async function scanChannels(ch: Channels, opts: ScanOptions = {}): Promis
 
 /** Keep looking for the shield even if the easier right-side code decodes first. */
 export async function scanSource(source: Source, opts: ScanOptions = {}): Promise<ScanHit[]> {
-  const hits = await stageA(source, opts);
-  if (opts.firstOnly && hits.length > 0) return hits;
-  if (hits.some((h) => SHIELD_RE.test(h.text))) {
-    hits.sort((a, b) => Number(SHIELD_RE.test(b.text)) - Number(SHIELD_RE.test(a.text)));
-    return hits;
+  const hits: ScanHit[] = [];
+  const done = () => opts.firstOnly ? hits.length > 0 : hits.some(isShieldHit);
+  const finish = () => opts.firstOnly ? hits : hits.sort(shieldFirst);
+  let zxingDeadline = Date.now() + (opts.budgetMs ?? 15000);
+  async function scan(region: Region, channel?: 'gray' | 'value') {
+    if (Date.now() >= zxingDeadline) return;
+    for (const scale of region.scales) {
+      const w = Math.round(region.ch.gray.width * scale);
+      const h = Math.round(region.ch.gray.height * scale);
+      if (Math.max(w, h) > 3200 || Math.min(w, h) < 24) continue;
+      for (const [cname, base] of [['gray', region.ch.gray], ['value', region.ch.value]] as const) {
+        if (channel && channel !== cname) continue;
+        const scaled = scale === 1 ? base : resize(base, w, h);
+        for (const [vname, v] of variants(scaled, region.set)) {
+          for (const mirror of [false, true]) {
+            const img = mirror ? flipH(v) : v;
+            for (const text of await decodeOne(img)) {
+              if (hits.some((hit) => hit.text === text)) continue;
+              hits.push({
+                text,
+                source: 'zxing',
+                recipe: `${region.name}/${cname}/${vname}/s${scale}${mirror ? '/mirror' : ''}`,
+              });
+            }
+          }
+          // stop as soon as the priority target (shield code) is found
+          if (done()) return;
+          if (Date.now() >= zxingDeadline) return;
+        }
+      }
+    }
   }
-  const rescue = opts.rescue === false ? [] : await stageB(source.full(), opts);
-  const all = [...rescue, ...hits];
-  all.sort((a, b) => Number(SHIELD_RE.test(b.text)) - Number(SHIELD_RE.test(a.text)));
-  return all;
+
+  const { width, height, rgba } = source;
+  const yc = rgba && yellowCentroid(rgba, width, height);
+  function stickerRegion(frac: number, scales: number[]): Region | null {
+    const half = Math.round(Math.min(width, height) * frac);
+    if (!yc || half < 40) return null;
+    return {
+      name: `yellow@${yc.x},${yc.y}/${frac}`,
+      ch: source.sticker(yc.x, yc.y, half),
+      scales,
+      set: 'all',
+    };
+  }
+
+  let remaining = opts.rescue === false ? 0 : (opts.rescueBudgetMs ?? 60000);
+  const early = remaining > 0 && !opts.firstOnly;
+  const small = stickerRegion(0.07, early ? [1] : [1, 1.8]);
+  if (small) await scan(small);
+  if (done()) return finish();
+  if (!early) {
+    const large = stickerRegion(0.13, [1, 1.8]);
+    if (large) await scan(large);
+    if (done()) return finish();
+  }
+
+  const ch = source.full();
+  const scale = Math.min(1, (opts.maxDim ?? 1600) / Math.max(width, height));
+  const w = Math.round(width * scale);
+  const h = Math.round(height * scale);
+  const full = scale < 1 ? { gray: resize(ch.gray, w, h), value: resize(ch.value, w, h) } : ch;
+  const frame: Region = { name: 'full', ch: full, scales: [1], set: 'fast' };
+  await scan(frame, early ? 'gray' : undefined);
+  if (done()) return finish();
+
+  // Only density peaks are measured in the resized image. The sticker is already native.
+  const up = 1 / scale;
+  const peaks = densityPeaks(normalize(full.gray), 4, Math.max(8, Math.round(Math.min(w, h) / 28)))
+    .map(([x, y]): Point => [x * up, y * up]);
+  const pending = rescueRegions(ch.gray, yc ? [yc.x, yc.y] : null, peaks);
+  const thresholds: number[] = [];
+  for (let t = 0.3; t <= 0.75; t += 0.05) thresholds.push(t);
+
+  async function rescue(budget: number) {
+    const start = Date.now();
+    const until = start + budget;
+    while (pending.length && Date.now() < until) {
+      const results = await rescueScan(
+        pending[0](),
+        async (mu, n) => decodeMatrix(mu, n, thresholds)?.text ?? null,
+        { verbose: opts.verbose, deadline: until },
+      );
+      // Retry an interrupted crop after ZXing instead of trusting a partial ranking.
+      if (budget < remaining && Date.now() >= until) break;
+      pending.shift();
+      for (const { text } of results) {
+        if (!hits.some((hit) => hit.text === text)) hits.push({ text, source: 'rescue' });
+      }
+      if (done()) break;
+    }
+    const elapsed = Date.now() - start;
+    remaining -= elapsed;
+    zxingDeadline += elapsed;
+  }
+
+  // Give rescue a bounded head start without taking time from the ZXing ladder.
+  if (early) {
+    await rescue(Math.min(2500, remaining));
+    if (done()) return finish();
+    await scan(frame, 'value');
+    if (done()) return finish();
+    if (small) await scan({ ...small, scales: [1.8] });
+    if (done()) return finish();
+    const large = stickerRegion(0.13, [1, 1.8]);
+    if (large) await scan(large);
+    if (done()) return finish();
+  }
+  for (const region of fallbackRegions(ch, full, peaks)) {
+    if (Date.now() >= zxingDeadline) break;
+    await scan(region);
+    if (done()) return finish();
+  }
+  if (remaining > 0) await rescue(remaining);
+  return finish();
 }
 
 export async function scanGray(gray: Gray, opts: ScanOptions = {}): Promise<ScanHit[]> {
