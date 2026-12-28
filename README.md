@@ -34,7 +34,7 @@ testing.
 The default scan checks the small yellow sticker crop and the grayscale frame
 first. If neither finds the three-character shield, grid rescue gets up to
 2.5 seconds before the remaining ZXing variants. An interrupted rescue crop
-can retry with the remaining budget. The two ZXing passes share 15 seconds
+resumes at the next grid row with the remaining budget. The two ZXing passes share 15 seconds
 and the two rescue passes share 60 seconds by default.
 
 Use `rescue: false` to skip grid search. With `firstOnly: true`, the scanner
