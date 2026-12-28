@@ -117,42 +117,41 @@ interface Region {
   set: 'fast' | 'all';
 }
 
-/**
- * Candidate regions ordered by cost: cheap whole-frame pass first, then
- * native-resolution crops around texture-density peaks, then expensive
- * upscaled passes. Native crops matter because a 12 MP seal photo carries
- * codes only ~150 px wide; a global downscale destroys module detail.
- */
-function regions(ch: Channels, maxDim: number): Region[] {
-  const { gray, value } = ch;
-  const minDim = Math.min(gray.width, gray.height);
-  const fscale = Math.min(1, maxDim / Math.max(gray.width, gray.height));
-  if (ch.rgba) {
-    const yc = yellowCentroid(ch.rgba, gray.width, gray.height);
-    if (yc) {
-      const out0: Region[] = [];
-      for (const frac of [0.07, 0.13]) {
-        const half = Math.round(minDim * frac);
-        if (half < 40) continue;
-        out0.push({
-          name: `yellow@${Math.round(yc.x)},${Math.round(yc.y)}/${frac}`,
-          ch: {
-            gray: crop(gray, yc.x - half, yc.y - half, yc.x + half, yc.y + half),
-            value: crop(value, yc.x - half, yc.y - half, yc.x + half, yc.y + half),
-          },
-          scales: [1, 1.8],
-          set: 'all',
-        });
-      }
-      return [...out0, ...regionsWithoutYellow(ch, maxDim)];
-    }
-  }
-  return regionsWithoutYellow(ch, maxDim);
+interface Source {
+  width: number;
+  height: number;
+  rgba?: Channels['rgba'];
+  full(): Channels;
+  sticker(cx: number, cy: number, half: number): Channels;
 }
 
-function regionsWithoutYellow(ch: Channels, maxDim: number): Region[] {
+function cropAt(ch: Channels, cx: number, cy: number, half: number): Channels {
+  return {
+    gray: crop(ch.gray, cx - half, cy - half, cx + half, cy + half),
+    value: crop(ch.value, cx - half, cy - half, cx + half, cy + half),
+  };
+}
+
+/** A sticker hit can skip splitting, resizing and locating peaks in the full photo. */
+function* regions(source: Source, maxDim: number): Generator<Region> {
+  const { width, height, rgba } = source;
+  const minDim = Math.min(width, height);
+  const yc = rgba && yellowCentroid(rgba, width, height);
+  if (yc) {
+    for (const frac of [0.07, 0.13]) {
+      const half = Math.round(minDim * frac);
+      if (half < 40) continue;
+      yield {
+        name: `yellow@${yc.x},${yc.y}/${frac}`,
+        ch: source.sticker(yc.x, yc.y, half),
+        scales: [1, 1.8],
+        set: 'all',
+      };
+    }
+  }
+
+  const ch = source.full();
   const { gray, value } = ch;
-  const minDim = Math.min(gray.width, gray.height);
   const fscale = Math.min(1, maxDim / Math.max(gray.width, gray.height));
   const full: Channels = fscale < 1
     ? {
@@ -160,50 +159,45 @@ function regionsWithoutYellow(ch: Channels, maxDim: number): Region[] {
         value: resize(value, Math.round(value.width * fscale), Math.round(value.height * fscale)),
       }
     : ch;
+  yield { name: 'full', ch: full, scales: [1], set: 'fast' };
+
   const up = fscale < 1 ? 1 / fscale : 1;
   const peaks = densityPeaks(
     normalize(full.gray),
     4,
     Math.max(8, Math.round(Math.min(full.gray.width, full.gray.height) / 28)),
   );
-  const cropAt = (cx: number, cy: number, half: number): Channels => ({
-    gray: crop(gray, cx - half, cy - half, cx + half, cy + half),
-    value: crop(value, cx - half, cy - half, cx + half, cy + half),
-  });
-
-  const out: Region[] = [{ name: 'full', ch: full, scales: [1], set: 'fast' }];
   for (const frac of [0.09, 0.16]) {
     const half = Math.round(minDim * frac);
     if (half < 40) continue;
     for (const [px, py] of peaks) {
-      out.push({
+      yield {
         name: `peak@${Math.round(px * up)},${Math.round(py * up)}/${frac}`,
-        ch: cropAt(px * up, py * up, half),
+        ch: cropAt(ch, px * up, py * up, half),
         scales: [1, 1.8],
         set: 'all',
-      });
+      };
     }
   }
   for (const frac of [0.28, 0.45]) {
     const half = Math.round(minDim * frac);
     for (const [px, py] of peaks.slice(0, 2)) {
-      out.push({
+      yield {
         name: `peak@${Math.round(px * up)},${Math.round(py * up)}/${frac}`,
-        ch: cropAt(px * up, py * up, half),
+        ch: cropAt(ch, px * up, py * up, half),
         scales: [1],
         set: 'all',
-      });
+      };
     }
   }
-  out.push({ name: 'full-up', ch: full, scales: [2, 4], set: 'all' });
-  return out;
+  yield { name: 'full-up', ch: full, scales: [2, 4], set: 'all' };
 }
 
-async function stageA(ch: Channels, opts: ScanOptions): Promise<ScanHit[]> {
+async function stageA(source: Source, opts: ScanOptions): Promise<ScanHit[]> {
   const hits: ScanHit[] = [];
   const seen = new Set<string>();
   const deadline = Date.now() + (opts.budgetMs ?? 15000);
-  for (const region of regions(ch, opts.maxDim ?? 1600)) {
+  for (const region of regions(source, opts.maxDim ?? 1600)) {
     if (Date.now() > deadline) break;
     for (const scale of region.scales) {
       const w = Math.round(region.ch.gray.width * scale);
@@ -234,9 +228,6 @@ async function stageA(ch: Channels, opts: ScanOptions): Promise<ScanHit[]> {
   return hits;
 }
 
-/**
- * Scan pre-split channels for DataMatrix codes.
- */
 /** Run the grid rescue on the most promising native-resolution crops. */
 async function stageB(ch: Channels, opts: ScanOptions): Promise<ScanHit[]> {
   const thresholds: number[] = [];
@@ -290,19 +281,23 @@ const SHIELD_RE = /^[A-Za-z0-9]{3}$/;
 /** shield codes are the 3-character payloads printed on the coat of arms */
 const isShieldHit = (h: ScanHit) => SHIELD_RE.test(h.text);
 
-/**
- * Scan channels for DataMatrix codes. By default the whole hypothesis ladder
- * runs (no early exit) so the 3-character shield code is found even when the
- * easier right-side code decodes first; shield codes sort first.
- */
 export async function scanChannels(ch: Channels, opts: ScanOptions = {}): Promise<ScanHit[]> {
-  const hits = await stageA(ch, opts);
+  return scanSource({
+    width: ch.gray.width, height: ch.gray.height, rgba: ch.rgba,
+    full: () => ch,
+    sticker: (cx, cy, half) => cropAt(ch, cx, cy, half),
+  }, opts);
+}
+
+/** Keep looking for the shield even if the easier right-side code decodes first. */
+export async function scanSource(source: Source, opts: ScanOptions = {}): Promise<ScanHit[]> {
+  const hits = await stageA(source, opts);
   if (opts.firstOnly && hits.length > 0) return hits;
   if (hits.some((h) => SHIELD_RE.test(h.text))) {
     hits.sort((a, b) => Number(SHIELD_RE.test(b.text)) - Number(SHIELD_RE.test(a.text)));
     return hits;
   }
-  const rescue = opts.rescue === false ? [] : await stageB(ch, opts);
+  const rescue = opts.rescue === false ? [] : await stageB(source.full(), opts);
   const all = [...rescue, ...hits];
   all.sort((a, b) => Number(SHIELD_RE.test(b.text)) - Number(SHIELD_RE.test(a.text)));
   return all;

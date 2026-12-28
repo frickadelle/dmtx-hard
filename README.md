@@ -31,14 +31,18 @@ const hits = await scanBlob(file);          // File/Blob from camera or input
 Runs in the browser (WASM decoder + pure-TS image ops) and under Node for
 testing.
 
-## Test corpus
+## Tests
+
+Run `npm test` with Node 22.18+ for the generated seal tests.
+Use `node test/runtime.mjs` to time full scans and isolated rescue on generated inputs.
+Add `--miss` to include the slower noise case.
 
 `test/corpus.mjs` expects photos in `/tmp/dmtx/corpus` (not committed —
 they contain private vehicle data). Place PNG/JPG photos of seals there and
 run:
 
 ```sh
-npm test   # node test/corpus.mjs
+node test/corpus.mjs --rescue
 ```
 
 Build: `npm run build` (bundle) · Demo: `npm run demo` → http://localhost:8734/demo · Benchmark: `npm run bench`
