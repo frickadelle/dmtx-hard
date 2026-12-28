@@ -42,7 +42,7 @@ function yellowCentroid(rgb: Uint8Array | Uint8ClampedArray, width: number, heig
   ys.sort((a, b) => a - b);
   return { x: xs[xs.length >> 1], y: ys[ys.length >> 1] }; // median: robust to outliers
 }
-import { rescueScan, densityPeaks, normalize } from './rescue.ts';
+import { createGridSearch, densityPeaks, normalize } from './rescue.ts';
 import type { RescueHit } from './rescue.ts';
 import { decodeMatrix } from './ecc200.ts';
 
@@ -266,17 +266,15 @@ export async function scanSource(source: Source, opts: ScanOptions = {}): Promis
   const thresholds: number[] = [];
   for (let t = 0.3; t <= 0.75; t += 0.05) thresholds.push(t);
 
+  let search: ReturnType<typeof createGridSearch> | undefined;
   async function rescue(budget: number) {
     const start = Date.now();
     const until = start + budget;
     while (pending.length && Date.now() < until) {
-      const results = await rescueScan(
-        pending[0](),
-        async (mu, n) => decodeMatrix(mu, n, thresholds)?.text ?? null,
-        { verbose: opts.verbose, deadline: until },
-      );
-      // Retry an interrupted crop after ZXing instead of trusting a partial ranking.
-      if (budget < remaining && Date.now() >= until) break;
+      search ??= createGridSearch(pending[0](), { verbose: opts.verbose });
+      if (!search.advance(until) && budget < remaining) break;
+      const results = await search.decode(async (mu, n) => decodeMatrix(mu, n, thresholds)?.text ?? null);
+      search = undefined;
       pending.shift();
       for (const { text } of results) {
         if (!hits.some((hit) => hit.text === text)) hits.push({ text, source: 'rescue' });

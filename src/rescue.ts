@@ -243,23 +243,25 @@ function sampleGrid(
   const { width: w, height: h, data } = gray;
   const d = borderBuffer ?? new Float32Array(n * n);
   const half = (n - 1) / 2;
+  // The affine grid reaches its extrema at the corners. Keep the sampler's
+  // addition order for candidates lying exactly on the image boundary.
+  const ax = half * Math.abs(ux), ay = half * Math.abs(uy);
+  if (cx - ax - ay < 1 || cx + ax + ay > w - 2 ||
+      cy - ay - ax < 1 || cy + ay + ax > h - 2) return null;
   for (let j = 0; j < n; j++) {
-    // On interior rows the search only needs the left and right columns.
     const step = borderBuffer && j > 0 && j < n - 1 ? n - 1 : 1;
+    const dx = (j - half) * vx, dy = (j - half) * vy;
     for (let i = 0; i < n; i += step) {
-      const a = i - half;
-      const b = j - half;
-      const x = cx + a * ux + b * vx;
-      const y = cy + a * uy + b * vy;
-      if (x < 1 || y < 1 || x > w - 2 || y > h - 2) return null;
+      const x = cx + (i - half) * ux + dx;
+      const y = cy + (i - half) * uy + dy;
       const x0 = Math.floor(x);
       const y0 = Math.floor(y);
       const tx = x - x0;
       const ty = y - y0;
-      const r0 = y0 * w;
+      const p = y0 * w + x0;
       const v =
-        (data[r0 + x0] * (1 - tx) + data[r0 + x0 + 1] * tx) * (1 - ty) +
-        (data[r0 + w + x0] * (1 - tx) + data[r0 + w + x0 + 1] * tx) * ty;
+        (data[p] * (1 - tx) + data[p + 1] * tx) * (1 - ty) +
+        (data[p + w] * (1 - tx) + data[p + w + 1] * tx) * ty;
       d[j * n + i] = 1 - v / 255;
     }
   }
@@ -341,6 +343,43 @@ export function alignmentScore(m: Mu): number {
   return Math.max(borderScore(m), clockScore(m));
 }
 
+/** Score all eight poses of an even grid from its four edges. */
+export function bestBorder(d: Float32Array, n: number): number {
+  const end = n * (n - 1);
+  const nw = d[0], ne = d[n - 1], se = d[end + n - 1], sw = d[end];
+  let top = 0, right = 0, bottom = 0, left = 0;
+  let t = nw - ne, r = ne - se, s = se - sw, l = sw - nw;
+  // Clockwise alternating sums include both corners. Interior totals exclude them.
+  for (let i = 1; i < n - 1; i += 2) {
+    const j = i * n;
+    const t1 = d[i], t2 = d[i + 1];
+    const r1 = d[j + n - 1], r2 = d[j + 2 * n - 1];
+    const b1 = d[end + i], b2 = d[end + i + 1];
+    const l1 = d[j], l2 = d[j + n];
+    top += t1 + t2;
+    right += r1 + r2;
+    bottom += b1 + b2;
+    left += l1 + l2;
+    t += t2 - t1;
+    r += r2 - r1;
+    s += b1 - b2;
+    l += l1 - l2;
+  }
+  // Each adjacent pair can form the clock tracks. Reflecting across their
+  // shared corner swaps the two remaining edge totals in borderExpect.
+  const tr = t - r, br = r - s, bl = s - l, tl = l - t;
+  const clock = n + Math.max(tr, br, bl, tl);
+  // Remove the double-counted white corner, add its opposite black corner,
+  // then add n-2 plus the better of the two opposite interior contrasts.
+  const border = 2 * n - 3 + Math.max(
+    tr + ne + sw + Math.abs(bottom - left),
+    br + se + nw + Math.abs(left - top),
+    bl + sw + ne + Math.abs(top - right),
+    tl + nw + se + Math.abs(right - bottom),
+  );
+  return Math.max(clock / (2 * n), border / (4 * n - 4));
+}
+
 /** Only the perimeter contributes to alignment. Rotate its indices once per size. */
 function makeScorer(gray: Gray, n: number) {
   const { e, mask } = borderExpect(n);
@@ -352,9 +391,12 @@ function makeScorer(gray: Gray, n: number) {
   });
   const oriented = { d: new Float32Array(n * n), n };
   const buffer = new Float32Array(n * n);
-  return (cx: number, cy: number, pitch: number, angle: number) => {
+  return (cx: number, cy: number, pitch: number, angle: number, cutoff = -1) => {
     const mu = sampleGrid(gray, cx, cy, pitch, n, angle, buffer);
     if (!mu) return -1;
+    // Retain original summation order for every possible finalist, including
+    // ties. The margin covers rounding when regrouping the Float32 samples.
+    if (n % 2 === 0 && bestBorder(mu.d, n) + 1e-10 < cutoff) return -1;
     let best = -1;
     for (const map of maps) {
       let sum = 0;
@@ -404,19 +446,24 @@ export async function rescueScan(
   decode: DecodePure,
   opts: SearchOptions = {},
 ): Promise<RescueHit[]> {
+  const deadline = opts.deadline ?? Infinity;
+  if ((opts.peaks ?? 1) <= 0 || Date.now() >= deadline) return [];
+  const search = createGridSearch(gray, opts);
+  search.advance(deadline);
+  return search.decode(decode);
+}
+
+/** Suspend at a row boundary so an intervening ZXing pass costs no grid work. */
+export function createGridSearch(gray: Gray, opts: SearchOptions = {}) {
   const nValues = opts.nValues ?? [10, 12, 14, 16, 18, 20, 22, 24, 26, 28];
   const angles = opts.angles ?? [-12, -9, -6, -3, 0, 3, 6, 9, 12];
-  const decodeTop = opts.decodeTop ?? 30;
-  const deadline = opts.deadline ?? Number.POSITIVE_INFINITY;
-  if ((opts.peaks ?? 1) <= 0 || Date.now() > deadline) return [];
   const blurred = gaussianBlur(normalize(gray), 1.4);
   const { width: w, height: h } = blurred;
-  const cands: Cand[] = [];
 
   // Stage B already selected this crop. Every center in it is visited below.
   const scorers = new Map<number, ReturnType<typeof makeScorer>>();
   const pitches = pitchCandidates(blurred);
-  const top: Cand[] = []; // min-heap by score, bounded 40
+  const top: Cand[] = []; // ascending, bounded to 40
   const pushTop = (c: Cand) => {
     if (top.length < 40) {
       top.push(c);
@@ -426,36 +473,45 @@ export async function rescueScan(
       top.sort((a, b) => a.score - b.score);
     }
   };
-  search: for (const pitch of pitches) {
-    for (const n of nValues) {
-      const span = pitch * n;
-      if (span > 1.02 * Math.min(w, h) || span < 36) continue;
-      if (!scorers.has(n)) scorers.set(n, makeScorer(blurred, n));
-      const score = scorers.get(n)!;
-      for (const ang of angles) {
-        const t = (ang * Math.PI) / 180;
-        const ux = Math.cos(t) * pitch;
-        const uy = Math.sin(t) * pitch;
-        const vx = -Math.sin(t) * pitch;
-        const vy = Math.cos(t) * pitch;
-        const half = (n - 1) / 2;
-        const minX = half * ux + half * vx;
-        const minY = half * uy + half * vy;
-        const maxX = (n - 1 - half) * ux + (n - 1 - half) * vx;
-        const maxY = (n - 1 - half) * uy + (n - 1 - half) * vy;
-        for (let cy = span / 2; cy <= h - span / 2 + 0.01; cy += pitch) {
-          if (Date.now() > deadline) break search;
-          for (let cx = span / 2; cx <= w - span / 2 + 0.01; cx += pitch) {
-            if (Date.now() > deadline) break search;
-            if (cx + minX < 1 || cy + minY < 1) continue;
-            if (cx + maxX > w - 2 || cy + maxY > h - 2) continue;
-            const s = score(cx, cy, pitch, ang);
-            if (s >= 0) pushTop({ score: s, n, pitch, angle: ang, cx, cy });
+  let deadline = Infinity;
+  function* sweep() {
+    for (const pitch of pitches) {
+      for (const n of nValues) {
+        const span = pitch * n;
+        if (span > 1.02 * Math.min(w, h) || span < 36) continue;
+        if (!scorers.has(n)) scorers.set(n, makeScorer(blurred, n));
+        const score = scorers.get(n)!;
+        for (const ang of angles) {
+          for (let cy = span / 2; cy <= h - span / 2 + 0.01; cy += pitch) {
+            while (Date.now() >= deadline) yield;
+            for (let cx = span / 2; cx <= w - span / 2 + 0.01; cx += pitch) {
+              const s = score(cx, cy, pitch, ang, top.length === 40 ? top[0].score : -1);
+              if (s >= 0) pushTop({ score: s, n, pitch, angle: ang, cx, cy });
+            }
           }
         }
       }
     }
   }
+  const rows = sweep();
+  return {
+    advance(until: number) {
+      deadline = until;
+      return rows.next().done === true;
+    },
+    decode: (decode: DecodePure) => decodeBest(blurred, top, scorers, decode, opts),
+  };
+}
+
+async function decodeBest(
+  blurred: Gray,
+  top: Cand[],
+  scorers: Map<number, ReturnType<typeof makeScorer>>,
+  decode: DecodePure,
+  opts: SearchOptions,
+): Promise<RescueHit[]> {
+  const cands: Cand[] = [];
+  const decodeTop = opts.decodeTop ?? 30;
   top.sort((a, b) => b.score - a.score);
   // refine top 3 around (cx, cy)
   for (const c0 of top.slice(0, 3)) {
